@@ -130,7 +130,9 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
             ax3.axvline(c, color="grey", lw=0.4, alpha=0.3)
         ax3.set_xlabel(f"Reaction Coordinate ({cv_unit})")
         ax3.set_ylabel("Density")
-        ax3.set_title(f"Window Sampling Overlap ({nwin} windows)")
+        _eq = results.get("equil_time", 0.0) or 0.0
+        _eqtxt = f", {_eq:g} ps equil. discarded" if _eq > 0 else ""
+        ax3.set_title(f"Window Sampling Overlap ({nwin} windows{_eqtxt})")
     else:
         ax3.errorbar(x_train, x_means, yerr=2 * np.sqrt(x_vars / n_samples), fmt="o",
                      alpha=0.6, markersize=4, label="Mean position \u00b12\u03c3")

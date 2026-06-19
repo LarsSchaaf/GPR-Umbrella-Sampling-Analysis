@@ -89,6 +89,8 @@ def load_plumed_colvar_data(
     centers: str | np.ndarray | list | None = None,
     kappa_in_kj_per_mol: bool = False,
     cv_col: int = 1,
+    equil_time: float = 0.0,
+    time_col: int = 0,
 ) -> dict:
     """Load umbrella window data from PLUMED COLVAR files.
 
@@ -108,6 +110,15 @@ def load_plumed_colvar_data(
         If True, kappa values are in kJ/mol/CV_unit².  Default False.
     cv_col : int
         Column index (0-based) for the CV in COLVAR files.  Default 1.
+    equil_time : float
+        Equilibration period to discard from the *start* of each window, in the
+        time units of ``time_col`` (PLUMED COLVAR ``time`` is ps for enzts runs:
+        timestep 1 fs x stride 10 = 0.01 ps/row, so 1.0 ps = first 100 rows).
+        Rows with ``time < time[0] + equil_time`` are dropped before computing
+        means/variances.  Default 0.0 (use all samples).
+    time_col : int
+        Column index (0-based) of the time column used for equilibration
+        cropping.  Default 0.
 
     Returns
     -------
@@ -134,11 +145,26 @@ def load_plumed_colvar_data(
 
     # Load positions from each COLVAR file
     all_positions: list[np.ndarray] = []
+    n_discarded: list[int] = []
     for cf in colvar_files:
         data = np.loadtxt(cf, comments="#")
         if data.ndim == 1:
             data = data.reshape(1, -1)
+        n_before = data.shape[0]
+        if equil_time > 0.0 and data.shape[0] > 1:
+            t = data[:, time_col]
+            mask = t >= (t[0] + equil_time)
+            # keep the equilibration crop only if it leaves enough samples to
+            # estimate a variance; otherwise the window is too short -> keep all.
+            if int(mask.sum()) >= 10:
+                data = data[mask]
+        n_discarded.append(n_before - data.shape[0])
         all_positions.append(data[:, cv_col])
+    if equil_time > 0.0:
+        print(
+            f"  discarded first {equil_time:g} (time units) per window as "
+            f"equilibration: {n_discarded} rows dropped"
+        )
 
     n_windows = len(colvar_files)
 
@@ -373,6 +399,8 @@ def gpr_umbrella_integration(
     centers: str | np.ndarray | list | None = None,
     kappa_in_kj_per_mol: bool = False,
     cv_col: int = 1,
+    equil_time: float = 0.0,
+    time_col: int = 0,
     cv_unit: str = "nm",
     energy_unit: str = "eV",
     output_prefix: str | None = None,
@@ -417,6 +445,8 @@ def gpr_umbrella_integration(
             centers=centers,
             kappa_in_kj_per_mol=kappa_in_kj_per_mol,
             cv_col=cv_col,
+            equil_time=equil_time,
+            time_col=time_col,
         )
         base_dir = os.path.dirname(os.path.abspath(colvar_dir).rstrip("/"))
     elif data_folder is not None:
@@ -727,6 +757,7 @@ def gpr_umbrella_integration(
         "loo_stds": loo_stds,
         "loo_z": loo_z,
         "all_positions": all_positions,
+        "equil_time": equil_time,
     }
 
     fig_path = None

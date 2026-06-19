@@ -26,6 +26,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Kappa values are in kJ/mol/CV^2 instead of eV/CV^2")
     parser.add_argument("--cv-col", type=int, default=1,
                         help="0-based column index for the CV in COLVAR files (default: 1)")
+    parser.add_argument("--equil-time", type=float, default=1.0,
+                        help="Equilibration discarded from the start of each window, in "
+                             "COLVAR time units (ps for enzts runs; default: 1.0 ps)")
+    parser.add_argument("--time-col", type=int, default=0,
+                        help="0-based column index of the time column (default: 0)")
 
     # ---- units ----
     parser.add_argument("--cv-unit", default="nm",
@@ -66,6 +71,8 @@ def main() -> int:
             centers=args.centers,
             kappa_in_kj_per_mol=args.kappa_kj,
             cv_col=args.cv_col,
+            equil_time=args.equil_time,
+            time_col=args.time_col,
             cv_unit=args.cv_unit,
             energy_unit=args.energy_unit,
             output_prefix=args.output_prefix,
