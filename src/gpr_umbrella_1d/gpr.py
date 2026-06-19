@@ -726,6 +726,7 @@ def gpr_umbrella_integration(
         "loo_means": loo_means,
         "loo_stds": loo_stds,
         "loo_z": loo_z,
+        "all_positions": all_positions,
     }
 
     fig_path = None

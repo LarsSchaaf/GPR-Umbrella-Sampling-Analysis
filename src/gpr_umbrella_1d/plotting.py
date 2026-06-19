@@ -21,8 +21,37 @@ def apply_plot_style() -> None:
     })
 
 
+def compute_barrier(x_star, pmf, energy_unit: str = "eV") -> dict:
+    """Forward/reverse barrier + reaction free energy from a 1D PMF.
+
+    Reactant = left end (min x), product = right end (max x); transition state =
+    global PMF maximum between them. Returns values in the native energy unit and,
+    when that unit is eV, also in kcal/mol.
+    """
+    pmf = np.asarray(pmf)
+    i_ts = int(np.argmax(pmf))
+    f_react, f_prod, f_ts = float(pmf[0]), float(pmf[-1]), float(pmf[i_ts])
+    out = {
+        "x_ts": float(x_star[i_ts]),
+        "dF_fwd": f_ts - f_react,
+        "dF_rev": f_ts - f_prod,
+        "dG_rxn": f_prod - f_react,
+        "i_ts": i_ts,
+        "energy_unit": energy_unit,
+    }
+    if energy_unit.lower() == "ev":
+        k = 23.060541945  # eV -> kcal/mol
+        out["kcal"] = {"dF_fwd": out["dF_fwd"] * k, "dF_rev": out["dF_rev"] * k,
+                       "dG_rxn": out["dG_rxn"] * k}
+    return out
+
+
 def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Figure:
-    """Create a 3x3 diagnostic figure for GPR umbrella integration results."""
+    """Create a 3x3 diagnostic figure for GPR umbrella integration results.
+
+    Panel 1 annotates the barrier height; panel 3 overlays the per-window CV
+    sampling histograms (overlap check); panel 9 summarises the barrier.
+    """
     apply_plot_style()
 
     cv_unit = results.get("cv_unit", "nm")
@@ -48,15 +77,27 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     fig = plt.figure(figsize=(16, 10), constrained_layout=True)
     gs = fig.add_gridspec(3, 3)
 
-    # -- Panel 1: PMF --
+    barrier = compute_barrier(x_star, f_mean_diff, energy_unit)
+
+    # -- Panel 1: PMF (with barrier annotation) --
     ax1 = fig.add_subplot(gs[0, 0])
     ax1.plot(x_star, f_mean_diff, color="#1f77b4", linewidth=2, label="GP mean: \u0394F(x)")
     ax1.fill_between(x_star, f_mean_diff - 2 * std_diff, f_mean_diff + 2 * std_diff,
                      alpha=0.25, color="#1f77b4", label="\u00b12\u03c3")
+    x_ts, i_ts = barrier["x_ts"], barrier["i_ts"]
+    ax1.axvline(x_ts, color="#d62728", linestyle=":", alpha=0.7)
+    ax1.plot([x_ts], [f_mean_diff[i_ts]], "o", color="#d62728", markersize=7, zorder=5)
+    ax1.annotate(
+        f"\u0394F\u2021 = {barrier['dF_fwd']:.3f} {energy_unit}"
+        + (f"\n  = {barrier['kcal']['dF_fwd']:.1f} kcal/mol" if "kcal" in barrier else ""),
+        xy=(x_ts, f_mean_diff[i_ts]), xytext=(0.5, 0.92), textcoords="axes fraction",
+        fontsize=9, color="#d62728", ha="center", va="top",
+        bbox=dict(boxstyle="round", facecolor="white", edgecolor="#d62728", alpha=0.85),
+    )
     ax1.set_xlabel(f"Reaction Coordinate ({cv_unit})")
     ax1.set_ylabel(f"\u0394F ({energy_unit})")
-    ax1.set_title("PMF")
-    ax1.legend(loc="best")
+    ax1.set_title("PMF + Barrier")
+    ax1.legend(loc="lower right")
 
     # -- Panel 2: Mean Force --
     ax2 = fig.add_subplot(gs[0, 1])
@@ -70,15 +111,34 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     ax2.set_title("Mean Force")
     ax2.legend(loc="best")
 
-    # -- Panel 3: Position Sampling --
+    # -- Panel 3: Per-window CV sampling histograms (overlap check) --
     ax3 = fig.add_subplot(gs[0, 2])
-    ax3.errorbar(x_train, x_means, yerr=2 * np.sqrt(x_vars / n_samples), fmt="o",
-                 alpha=0.6, markersize=4, label="Mean position \u00b12\u03c3")
-    ax3.plot(x_train, x_train, linestyle="--", color="black", alpha=0.5, label="Window centres")
-    ax3.set_xlabel(f"Window Centre ({cv_unit})")
-    ax3.set_ylabel(f"Mean Position ({cv_unit})")
-    ax3.set_title("Position Sampling")
-    ax3.legend(loc="best")
+    all_positions = results.get("all_positions")
+    if all_positions:
+        cmap = plt.get_cmap("viridis")
+        nwin = len(all_positions)
+        lo = min(float(np.min(p)) for p in all_positions if len(p))
+        hi = max(float(np.max(p)) for p in all_positions if len(p))
+        bins = np.linspace(lo, hi, 60)
+        for i, p in enumerate(all_positions):
+            if len(p) < 2:
+                continue
+            col = cmap(i / max(nwin - 1, 1))
+            ax3.hist(p, bins=bins, density=True, histtype="stepfilled", alpha=0.07, color=col)
+            ax3.hist(p, bins=bins, density=True, histtype="step", lw=1.8, color=col)
+        for c in x_train:
+            ax3.axvline(c, color="grey", lw=0.4, alpha=0.3)
+        ax3.set_xlabel(f"Reaction Coordinate ({cv_unit})")
+        ax3.set_ylabel("Density")
+        ax3.set_title(f"Window Sampling Overlap ({nwin} windows)")
+    else:
+        ax3.errorbar(x_train, x_means, yerr=2 * np.sqrt(x_vars / n_samples), fmt="o",
+                     alpha=0.6, markersize=4, label="Mean position \u00b12\u03c3")
+        ax3.plot(x_train, x_train, linestyle="--", color="black", alpha=0.5, label="centres")
+        ax3.set_xlabel(f"Window Centre ({cv_unit})")
+        ax3.set_ylabel(f"Mean Position ({cv_unit})")
+        ax3.set_title("Position Sampling")
+        ax3.legend(loc="best")
 
     # -- Panel 4: Derivative Error per Window --
     ax4 = fig.add_subplot(gs[1, 0])
@@ -134,23 +194,39 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     # -- Panel 9: Summary Text --
     ax9 = fig.add_subplot(gs[2, 2])
     ax9.axis("off")
+
+    def _bar(val):
+        s = f"{val:+.3f} {energy_unit}"
+        if "kcal" in barrier:
+            s += f"  ({val * 23.060541945:+.1f} kcal/mol)"
+        return s
+
+    barrier_block = (
+        "BARRIER HEIGHT\n"
+        "============================\n"
+        f"  Forward  dF*: {_bar(barrier['dF_fwd'])}\n"
+        f"  Reverse  dF*: {_bar(barrier['dF_rev'])}\n"
+        f"  Reaction dG : {_bar(barrier['dG_rxn'])}\n"
+        f"  TS at RC = {barrier['x_ts']:.3f} {cv_unit}\n"
+        f"  (+/- {2 * std_diff[barrier['i_ts']]:.3f} {energy_unit} PMF 2-sigma at TS)\n\n"
+    )
     summary_text = (
-        "ANALYSIS SUMMARY\n"
-        "----------------------------\n\n"
-        f"Windows: {len(x_train)}\n"
-        f"RC range: {x_train.min():.3f} to {x_train.max():.3f} {cv_unit}\n"
-        f"Mean kappa: {results['kappa'].mean():.4f} {kappa_unit_label}\n\n"
-        f"Signal std sigma_f: {results['sigma_f']:.4f} {energy_unit}\n"
-        f"Lengthscale ell: {results['lengthscale']:.4f} {cv_unit}\n\n"
-        f"Mean PMF uncertainty: {std_diff.mean():.4f} {energy_unit}\n"
-        f"Mean deriv uncertainty: {deriv_std.mean():.4f} {deriv_unit}\n\n"
-        f"Training residual std: {std_residuals.std():.2f}\n"
-        f"LOO z-score std: {loo_z.std():.2f} (target: 1.0)\n"
+        barrier_block
+        + "ANALYSIS SUMMARY\n"
+        "----------------------------\n"
+        f"Windows: {len(x_train)}   "
+        f"RC: {x_train.min():.2f}..{x_train.max():.2f} {cv_unit}\n"
+        f"Mean kappa: {results['kappa'].mean():.3f} {kappa_unit_label}\n"
+        f"sigma_f: {results['sigma_f']:.4f} {energy_unit}   "
+        f"ell: {results['lengthscale']:.3f} {cv_unit}\n"
+        f"Mean PMF unc.: {std_diff.mean():.4f} {energy_unit}\n"
+        f"Train resid std: {std_residuals.std():.2f}   "
+        f"LOO z std: {loo_z.std():.2f}\n"
         f"LOO outside \u00b12\u03c3: {100 * np.mean(np.abs(loo_z) > 2):.1f}%\n"
     )
-    ax9.text(0.05, 0.95, summary_text, transform=ax9.transAxes, fontsize=9,
+    ax9.text(0.02, 0.98, summary_text, transform=ax9.transAxes, fontsize=8.5,
              verticalalignment="top", family="monospace",
-             bbox=dict(boxstyle="round", facecolor="#f4f1ea", alpha=0.8))
+             bbox=dict(boxstyle="round", facecolor="#fdf3d8", alpha=0.95))
 
     title = "GPR Umbrella Integration"
     if output_prefix:
