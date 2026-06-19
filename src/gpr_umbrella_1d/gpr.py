@@ -90,6 +90,7 @@ def load_plumed_colvar_data(
     kappa_in_kj_per_mol: bool = False,
     cv_col: int = 1,
     equil_time: float = 0.0,
+    max_time: float | None = None,
     time_col: int = 0,
 ) -> dict:
     """Load umbrella window data from PLUMED COLVAR files.
@@ -116,6 +117,12 @@ def load_plumed_colvar_data(
         timestep 1 fs x stride 10 = 0.01 ps/row, so 1.0 ps = first 100 rows).
         Rows with ``time < time[0] + equil_time`` are dropped before computing
         means/variances.  Default 0.0 (use all samples).
+    max_time : float, optional
+        Upper time cutoff per window, in the same time units as ``equil_time``.
+        Rows with ``time > time[0] + max_time`` are dropped, so each window is
+        truncated to its first ``max_time`` of simulation (the equilibration crop
+        is still applied first).  Used for barrier-vs-time convergence analysis.
+        Default ``None`` (no upper cutoff -- use all data to the end).
     time_col : int
         Column index (0-based) of the time column used for equilibration
         cropping.  Default 0.
@@ -151,19 +158,24 @@ def load_plumed_colvar_data(
         if data.ndim == 1:
             data = data.reshape(1, -1)
         n_before = data.shape[0]
-        if equil_time > 0.0 and data.shape[0] > 1:
+        if (equil_time > 0.0 or max_time is not None) and data.shape[0] > 1:
             t = data[:, time_col]
+            # window of simulation time kept: [t0 + equil_time, t0 + max_time].
+            # both bounds are measured from this window's first frame.
             mask = t >= (t[0] + equil_time)
-            # keep the equilibration crop only if it leaves enough samples to
-            # estimate a variance; otherwise the window is too short -> keep all.
+            if max_time is not None:
+                mask &= t <= (t[0] + max_time)
+            # keep the crop only if it leaves enough samples to estimate a
+            # variance; otherwise the window is too short -> keep all.
             if int(mask.sum()) >= 10:
                 data = data[mask]
         n_discarded.append(n_before - data.shape[0])
         all_positions.append(data[:, cv_col])
-    if equil_time > 0.0:
+    if equil_time > 0.0 or max_time is not None:
+        _bound = f", capped at {max_time:g}" if max_time is not None else ""
         print(
             f"  discarded first {equil_time:g} (time units) per window as "
-            f"equilibration: {n_discarded} rows dropped"
+            f"equilibration{_bound}: {n_discarded} rows dropped"
         )
 
     n_windows = len(colvar_files)
@@ -400,6 +412,7 @@ def gpr_umbrella_integration(
     kappa_in_kj_per_mol: bool = False,
     cv_col: int = 1,
     equil_time: float = 0.0,
+    max_time: float | None = None,
     time_col: int = 0,
     cv_unit: str = "nm",
     energy_unit: str = "eV",
@@ -446,6 +459,7 @@ def gpr_umbrella_integration(
             kappa_in_kj_per_mol=kappa_in_kj_per_mol,
             cv_col=cv_col,
             equil_time=equil_time,
+            max_time=max_time,
             time_col=time_col,
         )
         base_dir = os.path.dirname(os.path.abspath(colvar_dir).rstrip("/"))
@@ -758,6 +772,7 @@ def gpr_umbrella_integration(
         "loo_z": loo_z,
         "all_positions": all_positions,
         "equil_time": equil_time,
+        "max_time": max_time,
     }
 
     fig_path = None

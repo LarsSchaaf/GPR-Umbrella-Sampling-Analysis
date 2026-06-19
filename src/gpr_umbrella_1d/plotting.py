@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+from scipy.signal import find_peaks
+
+EV_TO_KCAL = 23.060541945
 
 
 def apply_plot_style() -> None:
@@ -19,6 +24,21 @@ def apply_plot_style() -> None:
         "xtick.labelsize": 9,
         "ytick.labelsize": 9,
     })
+
+
+def _add_kcal_axis(ax, energy_unit: str = "eV", label: str = "ΔF (kcal/mol)"):
+    """Mirror an eV energy y-axis with a secondary right axis in kcal/mol.
+
+    No-op (returns None) when the energy unit is not eV. Call after the primary
+    axis y-limits are settled (i.e. after plotting).
+    """
+    if energy_unit.lower() != "ev":
+        return None
+    ax2 = ax.twinx()
+    ax2.set_ylim(*(np.array(ax.get_ylim()) * EV_TO_KCAL))
+    ax2.set_ylabel(label)
+    ax2.grid(False)
+    return ax2
 
 
 def compute_barrier(x_star, pmf, energy_unit: str = "eV") -> dict:
@@ -46,6 +66,326 @@ def compute_barrier(x_star, pmf, energy_unit: str = "eV") -> dict:
     return out
 
 
+def find_extrema(x_star, pmf, n_max: int = 2) -> list[dict]:
+    """Up to ``n_max`` local maxima of a 1D PMF, ranked by prominence.
+
+    The PMF is taken relative to the reactant (``pmf[0]``), so each maximum's
+    ``height`` is the barrier ``ΔF`` from the reactant to that maximum. Interior
+    peaks are found with :func:`scipy.signal.find_peaks`; if none are found (a
+    monotonic profile) the global maximum is returned as a single extremum.
+    Returned list is sorted left-to-right by reaction coordinate.
+    """
+    x_star = np.asarray(x_star, dtype=float)
+    pmf = np.asarray(pmf, dtype=float)
+    f0 = float(pmf[0])
+
+    peaks, props = find_peaks(pmf, prominence=0.0)
+    if len(peaks) == 0:
+        i = int(np.argmax(pmf))
+        return [{"i": i, "x": float(x_star[i]), "height": float(pmf[i] - f0)}]
+
+    # keep the n_max most prominent, then order them by position
+    order = np.argsort(props["prominences"])[::-1][:n_max]
+    chosen = sorted(int(peaks[o]) for o in order)
+    return [{"i": i, "x": float(x_star[i]), "height": float(pmf[i] - f0)} for i in chosen]
+
+
+def _track_extrema(records: list[dict], n_max: int = 2) -> list[dict]:
+    """Group per-record extrema into time-continuous tracks by nearest position.
+
+    Each record is ``{time, x_star, pmf, pmf_std}``. Returns a list of tracks,
+    each ``{"time", "height", "std", "x"}`` arrays, sorted by mean position so the
+    left maximum is track 0. A peak joins the existing track whose last position is
+    closest (within ``tol``); otherwise it seeds a new track (capped at ``n_max``).
+    """
+    tracks: list[dict] = []
+    for rec in records:
+        x_star = np.asarray(rec["x_star"], dtype=float)
+        std = np.asarray(rec["pmf_std"], dtype=float)
+        tol = 0.15 * (x_star.max() - x_star.min())
+        for ex in find_extrema(x_star, rec["pmf"], n_max=n_max):
+            cand = [
+                (abs(ex["x"] - t["x"][-1]), t)
+                for t in tracks
+                if t["time"][-1] != rec["time"]  # one peak per track per record
+            ]
+            cand = [c for c in cand if c[0] <= tol]
+            if cand:
+                t = min(cand, key=lambda c: c[0])[1]
+            elif len(tracks) < n_max:
+                t = {"time": [], "height": [], "std": [], "x": []}
+                tracks.append(t)
+            else:
+                continue
+            t["time"].append(rec["time"])
+            t["height"].append(ex["height"])
+            t["std"].append(float(std[ex["i"]]))
+            t["x"].append(ex["x"])
+    for t in tracks:
+        for k in t:
+            t[k] = np.asarray(t[k], dtype=float)
+    tracks.sort(key=lambda t: float(np.mean(t["x"])))
+    return tracks
+
+
+def plot_barrier_convergence(
+    records: list[dict],
+    energy_unit: str = "eV",
+    cv_unit: str = "nm",
+    n_max: int = 2,
+    ax: plt.Axes | None = None,
+) -> plt.Figure:
+    """Barrier height vs. simulation time, tracking up to ``n_max`` PMF maxima.
+
+    ``records`` is a time-ordered list of ``{time, x_star, pmf, pmf_std}`` (one per
+    truncation). Each tracked maximum is drawn as a line with a ±2σ PMF band; if
+    the profile has a single maximum only one line is shown. Pass ``ax`` to draw
+    into an existing subplot (e.g. the summary figure) instead of a new figure.
+    """
+    apply_plot_style()
+    tracks = _track_extrema(records, n_max=n_max)
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(6.2, 4.6), constrained_layout=True)
+    else:
+        fig = ax.figure
+    colors = ["#d62728", "#1f77b4", "#2ca02c", "#9467bd"]
+    for k, t in enumerate(tracks):
+        col = colors[k % len(colors)]
+        label = f"Maximum {k + 1} (x≈{np.mean(t['x']):.2f} {cv_unit})"
+        if len(tracks) == 1:
+            label = "Barrier ΔF‡"
+        ax.fill_between(t["time"], t["height"] - 2 * t["std"], t["height"] + 2 * t["std"],
+                        color=col, alpha=0.18)
+        ax.plot(t["time"], t["height"], "-o", color=col, markersize=4, linewidth=1.8,
+                label=f"{label}: {t['height'][-1]:.3f} {energy_unit}")
+    ax.set_xlabel("Simulation time (ps)")
+    ax.set_ylabel(f"Barrier ΔF‡ ({energy_unit})")
+    ax.set_title("Barrier convergence")
+    ax.legend(loc="best")
+    _add_kcal_axis(ax, energy_unit, label="ΔF‡ (kcal/mol)")
+    return fig
+
+
+def plot_profile_overlay(
+    records: list[dict],
+    n_overlay: int = 5,
+    energy_unit: str = "eV",
+    cv_unit: str = "nm",
+    ax: plt.Axes | None = None,
+) -> plt.Figure:
+    """Overlay the last ``n_overlay`` PMF profiles, coloured by simulation time.
+
+    Oldest profile is drawn first at α=0.7, ramping to α=1.0 for the newest (drawn
+    on top). A ±2σ band is shown only on the newest profile. Colour encodes the
+    simulation time (viridis), matching the GPR overview palette. Pass ``ax`` to
+    draw into an existing subplot instead of a new figure.
+    """
+    apply_plot_style()
+    shown = records[-n_overlay:]
+    times = np.array([r["time"] for r in shown], dtype=float)
+    cmap = plt.get_cmap("viridis")
+    norm = Normalize(vmin=times.min(), vmax=times.max() if times.max() > times.min()
+                     else times.min() + 1.0)
+    alphas = np.linspace(0.7, 1.0, len(shown))
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(6.2, 4.6), constrained_layout=True)
+    else:
+        fig = ax.figure
+    for j, rec in enumerate(shown):  # oldest -> newest, newest on top
+        col = cmap(norm(rec["time"]))
+        is_last = j == len(shown) - 1
+        if is_last:
+            std = np.asarray(rec["pmf_std"], dtype=float)
+            ax.fill_between(rec["x_star"], np.asarray(rec["pmf"]) - 2 * std,
+                            np.asarray(rec["pmf"]) + 2 * std, color=col, alpha=0.15)
+        ax.plot(rec["x_star"], rec["pmf"], color=col, alpha=alphas[j],
+                linewidth=2.0 if is_last else 1.6, zorder=2 + j)
+    ax.set_xlabel(f"Reaction Coordinate ({cv_unit})")
+    ax.set_ylabel(f"ΔF ({energy_unit})")
+    ax.set_title(f"Free-energy profiles (last {len(shown)})")
+    ax2 = _add_kcal_axis(ax, energy_unit)
+
+    sm = ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+    # steal colorbar space from both axes so the kcal labels don't collide with it
+    cbar = fig.colorbar(sm, ax=[a for a in (ax, ax2) if a is not None])
+    cbar.set_label("Simulation time (ps)")
+    return fig
+
+
+def _panel_pmf(ax, results) -> dict:
+    """PMF + ±2σ band with barrier annotation. Returns the barrier dict."""
+    cv_unit = results.get("cv_unit", "nm")
+    energy_unit = results.get("energy_unit", "eV")
+    x_star = results["x_star"]
+    f_mean_diff = results["pmf_mean"]
+    std_diff = results["pmf_std"]
+    barrier = compute_barrier(x_star, f_mean_diff, energy_unit)
+    ax.plot(x_star, f_mean_diff, color="#1f77b4", linewidth=2, label="GP mean: ΔF(x)")
+    ax.fill_between(x_star, f_mean_diff - 2 * std_diff, f_mean_diff + 2 * std_diff,
+                    alpha=0.25, color="#1f77b4", label="±2σ")
+    x_ts, i_ts = barrier["x_ts"], barrier["i_ts"]
+    ax.axvline(x_ts, color="#d62728", linestyle=":", alpha=0.7)
+    ax.plot([x_ts], [f_mean_diff[i_ts]], "o", color="#d62728", markersize=7, zorder=5)
+    ax.annotate(
+        f"ΔF‡ = {barrier['dF_fwd']:.3f} {energy_unit}"
+        + (f"\n  = {barrier['kcal']['dF_fwd']:.1f} kcal/mol" if "kcal" in barrier else ""),
+        xy=(x_ts, f_mean_diff[i_ts]), xytext=(0.5, 0.92), textcoords="axes fraction",
+        fontsize=9, color="#d62728", ha="center", va="top",
+        bbox=dict(boxstyle="round", facecolor="white", edgecolor="#d62728", alpha=0.85),
+    )
+    ax.set_xlabel(f"Reaction Coordinate ({cv_unit})")
+    ax.set_ylabel(f"ΔF ({energy_unit})")
+    ax.set_title("PMF + Barrier")
+    ax.legend(loc="lower right")
+    _add_kcal_axis(ax, energy_unit)
+    return barrier
+
+
+def _panel_mean_force(ax, results, zero_line: bool = False) -> None:
+    """Mean force dF/dx with ±2σ and UI estimates; optional y=0 reference line."""
+    cv_unit = results.get("cv_unit", "nm")
+    energy_unit = results.get("energy_unit", "eV")
+    deriv_unit = results.get("deriv_unit", f"{energy_unit}/{cv_unit}")
+    x_star = results["x_star"]
+    deriv_mean_star = results["deriv_mean"]
+    deriv_std = results["deriv_std"]
+    x_train = results["x_centers"]
+    y = results["derivatives"]
+    derivative_errors = results["derivative_errors"]
+    ax.plot(x_star, deriv_mean_star, color="#ff7f0e", linewidth=2, label="GP mean: dF/dx")
+    ax.fill_between(x_star, deriv_mean_star - 2 * deriv_std, deriv_mean_star + 2 * deriv_std,
+                    alpha=0.25, color="#ff7f0e", label="±2σ")
+    ax.errorbar(x_train, y, yerr=2 * derivative_errors, fmt="o", color="black", markersize=4,
+                alpha=0.6, label="UI estimates ±2σ")
+    if zero_line:
+        ax.axhline(0, color="black", linewidth=1, alpha=0.6)
+    ax.set_xlabel(f"Reaction Coordinate ({cv_unit})")
+    ax.set_ylabel(f"dF/dx ({deriv_unit})")
+    ax.set_title("Mean Force")
+    ax.legend(loc="best")
+
+
+def _panel_sampling_kde(ax, results) -> None:
+    """Per-window CV sampling as smooth KDEs (overlap check), coloured by window."""
+    from scipy.stats import gaussian_kde
+
+    cv_unit = results.get("cv_unit", "nm")
+    x_train = results["x_centers"]
+    all_positions = results.get("all_positions")
+    if not all_positions:
+        ax.set_title("Window Sampling (no data)")
+        return
+    cmap = plt.get_cmap("viridis")
+    nwin = len(all_positions)
+    lo = min(float(np.min(p)) for p in all_positions if len(p))
+    hi = max(float(np.max(p)) for p in all_positions if len(p))
+    grid = np.linspace(lo, hi, 200)
+    for i, p in enumerate(all_positions):
+        if len(p) < 5 or np.std(p) < 1e-9:
+            continue
+        col = cmap(i / max(nwin - 1, 1))
+        try:
+            dens = gaussian_kde(p)(grid)
+        except np.linalg.LinAlgError:
+            continue
+        ax.plot(grid, dens, color=col, lw=1.6)
+        ax.fill_between(grid, dens, color=col, alpha=0.06)
+    for c in x_train:
+        ax.axvline(c, color="grey", lw=0.4, alpha=0.3)
+    ax.set_xlabel(f"Reaction Coordinate ({cv_unit})")
+    ax.set_ylabel("Density")
+    _eq = results.get("equil_time", 0.0) or 0.0
+    _eqtxt = f", {_eq:g} ps equil. discarded" if _eq > 0 else ""
+    ax.set_title(f"Window Sampling KDE ({nwin} windows{_eqtxt})")
+
+
+def _panel_summary_text(ax, results, barrier: dict | None = None) -> None:
+    """Off-axis text block summarising barrier heights and GP diagnostics."""
+    ax.axis("off")
+    cv_unit = results.get("cv_unit", "nm")
+    energy_unit = results.get("energy_unit", "eV")
+    kappa_unit_label = f"{energy_unit}/{cv_unit}²"
+    if barrier is None:
+        barrier = compute_barrier(results["x_star"], results["pmf_mean"], energy_unit)
+    std_diff = results["pmf_std"]
+    x_train = results["x_centers"]
+    std_residuals = results["training_std_residuals"]
+    loo_z = results["loo_z"]
+
+    def _bar(val):
+        s = f"{val:+.3f} {energy_unit}"
+        if "kcal" in barrier:
+            s += f"  ({val * EV_TO_KCAL:+.1f} kcal/mol)"
+        return s
+
+    barrier_block = (
+        "BARRIER HEIGHT\n"
+        "============================\n"
+        f"  Forward  dF*: {_bar(barrier['dF_fwd'])}\n"
+        f"  Reverse  dF*: {_bar(barrier['dF_rev'])}\n"
+        f"  Reaction dG : {_bar(barrier['dG_rxn'])}\n"
+        f"  TS at RC = {barrier['x_ts']:.3f} {cv_unit}\n"
+        f"  (+/- {2 * std_diff[barrier['i_ts']]:.3f} {energy_unit} PMF 2-sigma at TS)\n\n"
+    )
+    summary_text = (
+        barrier_block
+        + "ANALYSIS SUMMARY\n"
+        "----------------------------\n"
+        f"Windows: {len(x_train)}   "
+        f"RC: {x_train.min():.2f}..{x_train.max():.2f} {cv_unit}\n"
+        f"Mean kappa: {results['kappa'].mean():.3f} {kappa_unit_label}\n"
+        f"sigma_f: {results['sigma_f']:.4f} {energy_unit}   "
+        f"ell: {results['lengthscale']:.3f} {cv_unit}\n"
+        f"Mean PMF unc.: {std_diff.mean():.4f} {energy_unit}\n"
+        f"Train resid std: {std_residuals.std():.2f}   "
+        f"LOO z std: {loo_z.std():.2f}\n"
+        f"LOO outside ±2σ: {100 * np.mean(np.abs(loo_z) > 2):.1f}%\n"
+    )
+    ax.text(0.02, 0.98, summary_text, transform=ax.transAxes, fontsize=8.5,
+            verticalalignment="top", family="monospace",
+            bbox=dict(boxstyle="round", facecolor="#fdf3d8", alpha=0.95))
+
+
+def plot_summary(
+    results: dict,
+    records: list[dict],
+    n_overlay: int = 5,
+    output_prefix: str | None = None,
+) -> plt.Figure:
+    """2x3 summary figure combining the full-data run with the convergence records.
+
+    Boxes: (1) PMF + barrier with uncertainty, (2) mean force/gradient with a y=0
+    line, (3) barrier-vs-time convergence, (4) free-energy-profile overlay coloured
+    by time, (5) per-window sampling KDE, (6) summary text. ``results`` is a full
+    ``gpr_umbrella_integration`` result dict; ``records`` are the per-truncation
+    ``{time, x_star, pmf, pmf_std}`` entries used by boxes 3 and 4.
+    """
+    apply_plot_style()
+    cv_unit = results.get("cv_unit", "nm")
+    energy_unit = results.get("energy_unit", "eV")
+
+    fig = plt.figure(figsize=(16, 9), constrained_layout=True)
+    gs = fig.add_gridspec(2, 3)
+
+    barrier = _panel_pmf(fig.add_subplot(gs[0, 0]), results)
+    _panel_mean_force(fig.add_subplot(gs[0, 1]), results, zero_line=True)
+    plot_barrier_convergence(records, energy_unit=energy_unit, cv_unit=cv_unit,
+                             ax=fig.add_subplot(gs[0, 2]))
+    plot_profile_overlay(records, n_overlay=n_overlay, energy_unit=energy_unit,
+                         cv_unit=cv_unit, ax=fig.add_subplot(gs[1, 0]))
+    _panel_sampling_kde(fig.add_subplot(gs[1, 1]), results)
+    _panel_summary_text(fig.add_subplot(gs[1, 2]), results, barrier)
+
+    title = "GPR Umbrella Summary"
+    if output_prefix:
+        title = f"{title}: {output_prefix}"
+    fig.suptitle(title, fontsize=13, fontweight="bold")
+    return fig
+
+
 def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Figure:
     """Create a 3x3 diagnostic figure for GPR umbrella integration results.
 
@@ -57,15 +397,8 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     cv_unit = results.get("cv_unit", "nm")
     energy_unit = results.get("energy_unit", "eV")
     deriv_unit = results.get("deriv_unit", f"{energy_unit}/{cv_unit}")
-    kappa_unit_label = f"{energy_unit}/{cv_unit}\u00b2"
 
-    x_star = results["x_star"]
-    f_mean_diff = results["pmf_mean"]
-    std_diff = results["pmf_std"]
-    deriv_mean_star = results["deriv_mean"]
-    deriv_std = results["deriv_std"]
     x_train = results["x_centers"]
-    y = results["derivatives"]
     derivative_errors = results["derivative_errors"]
     x_means = results["x_means"]
     x_vars = results["x_vars"]
@@ -77,39 +410,9 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     fig = plt.figure(figsize=(16, 10), constrained_layout=True)
     gs = fig.add_gridspec(3, 3)
 
-    barrier = compute_barrier(x_star, f_mean_diff, energy_unit)
-
-    # -- Panel 1: PMF (with barrier annotation) --
-    ax1 = fig.add_subplot(gs[0, 0])
-    ax1.plot(x_star, f_mean_diff, color="#1f77b4", linewidth=2, label="GP mean: \u0394F(x)")
-    ax1.fill_between(x_star, f_mean_diff - 2 * std_diff, f_mean_diff + 2 * std_diff,
-                     alpha=0.25, color="#1f77b4", label="\u00b12\u03c3")
-    x_ts, i_ts = barrier["x_ts"], barrier["i_ts"]
-    ax1.axvline(x_ts, color="#d62728", linestyle=":", alpha=0.7)
-    ax1.plot([x_ts], [f_mean_diff[i_ts]], "o", color="#d62728", markersize=7, zorder=5)
-    ax1.annotate(
-        f"\u0394F\u2021 = {barrier['dF_fwd']:.3f} {energy_unit}"
-        + (f"\n  = {barrier['kcal']['dF_fwd']:.1f} kcal/mol" if "kcal" in barrier else ""),
-        xy=(x_ts, f_mean_diff[i_ts]), xytext=(0.5, 0.92), textcoords="axes fraction",
-        fontsize=9, color="#d62728", ha="center", va="top",
-        bbox=dict(boxstyle="round", facecolor="white", edgecolor="#d62728", alpha=0.85),
-    )
-    ax1.set_xlabel(f"Reaction Coordinate ({cv_unit})")
-    ax1.set_ylabel(f"\u0394F ({energy_unit})")
-    ax1.set_title("PMF + Barrier")
-    ax1.legend(loc="lower right")
-
-    # -- Panel 2: Mean Force --
-    ax2 = fig.add_subplot(gs[0, 1])
-    ax2.plot(x_star, deriv_mean_star, color="#ff7f0e", linewidth=2, label="GP mean: dF/dx")
-    ax2.fill_between(x_star, deriv_mean_star - 2 * deriv_std, deriv_mean_star + 2 * deriv_std,
-                     alpha=0.25, color="#ff7f0e", label="\u00b12\u03c3")
-    ax2.errorbar(x_train, y, yerr=2 * derivative_errors, fmt="o", color="black", markersize=4,
-                 alpha=0.6, label="UI estimates \u00b12\u03c3")
-    ax2.set_xlabel(f"Reaction Coordinate ({cv_unit})")
-    ax2.set_ylabel(f"dF/dx ({deriv_unit})")
-    ax2.set_title("Mean Force")
-    ax2.legend(loc="best")
+    # -- Panel 1: PMF (with barrier annotation) --  /  Panel 2: Mean Force --
+    barrier = _panel_pmf(fig.add_subplot(gs[0, 0]), results)
+    _panel_mean_force(fig.add_subplot(gs[0, 1]), results)
 
     # -- Panel 3: Per-window CV sampling histograms (overlap check) --
     ax3 = fig.add_subplot(gs[0, 2])
@@ -194,41 +497,7 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     ax8.legend(loc="best")
 
     # -- Panel 9: Summary Text --
-    ax9 = fig.add_subplot(gs[2, 2])
-    ax9.axis("off")
-
-    def _bar(val):
-        s = f"{val:+.3f} {energy_unit}"
-        if "kcal" in barrier:
-            s += f"  ({val * 23.060541945:+.1f} kcal/mol)"
-        return s
-
-    barrier_block = (
-        "BARRIER HEIGHT\n"
-        "============================\n"
-        f"  Forward  dF*: {_bar(barrier['dF_fwd'])}\n"
-        f"  Reverse  dF*: {_bar(barrier['dF_rev'])}\n"
-        f"  Reaction dG : {_bar(barrier['dG_rxn'])}\n"
-        f"  TS at RC = {barrier['x_ts']:.3f} {cv_unit}\n"
-        f"  (+/- {2 * std_diff[barrier['i_ts']]:.3f} {energy_unit} PMF 2-sigma at TS)\n\n"
-    )
-    summary_text = (
-        barrier_block
-        + "ANALYSIS SUMMARY\n"
-        "----------------------------\n"
-        f"Windows: {len(x_train)}   "
-        f"RC: {x_train.min():.2f}..{x_train.max():.2f} {cv_unit}\n"
-        f"Mean kappa: {results['kappa'].mean():.3f} {kappa_unit_label}\n"
-        f"sigma_f: {results['sigma_f']:.4f} {energy_unit}   "
-        f"ell: {results['lengthscale']:.3f} {cv_unit}\n"
-        f"Mean PMF unc.: {std_diff.mean():.4f} {energy_unit}\n"
-        f"Train resid std: {std_residuals.std():.2f}   "
-        f"LOO z std: {loo_z.std():.2f}\n"
-        f"LOO outside \u00b12\u03c3: {100 * np.mean(np.abs(loo_z) > 2):.1f}%\n"
-    )
-    ax9.text(0.02, 0.98, summary_text, transform=ax9.transAxes, fontsize=8.5,
-             verticalalignment="top", family="monospace",
-             bbox=dict(boxstyle="round", facecolor="#fdf3d8", alpha=0.95))
+    _panel_summary_text(fig.add_subplot(gs[2, 2]), results, barrier)
 
     title = "GPR Umbrella Integration"
     if output_prefix:
