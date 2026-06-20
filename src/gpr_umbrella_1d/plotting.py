@@ -45,17 +45,23 @@ def compute_barrier(x_star, pmf, energy_unit: str = "eV") -> dict:
     """Forward/reverse barrier + reaction free energy from a 1D PMF.
 
     Reactant = left end (min x), product = right end (max x); transition state =
-    global PMF maximum between them. Returns values in the native energy unit and,
-    when that unit is eV, also in kcal/mol.
+    global PMF maximum between them. The forward barrier is measured from the
+    *preceding minimum* -- the lowest point of the PMF to the left of the TS
+    (``min(pmf[:i_ts+1])``) -- rather than from the first sampled point, since the
+    profile dips into a reactant well before climbing. Returns values in the native
+    energy unit and, when that unit is eV, also in kcal/mol.
     """
     pmf = np.asarray(pmf)
     i_ts = int(np.argmax(pmf))
-    f_react, f_prod, f_ts = float(pmf[0]), float(pmf[-1]), float(pmf[i_ts])
+    i_min_pre = int(np.argmin(pmf[: i_ts + 1]))  # well bottom left of the TS
+    f_prod, f_ts, f_min_pre = float(pmf[-1]), float(pmf[i_ts]), float(pmf[i_min_pre])
     out = {
         "x_ts": float(x_star[i_ts]),
-        "dF_fwd": f_ts - f_react,
+        "x_min_pre": float(x_star[i_min_pre]),
+        "i_min_pre": i_min_pre,
+        "dF_fwd": f_ts - f_min_pre,
         "dF_rev": f_ts - f_prod,
-        "dG_rxn": f_prod - f_react,
+        "dG_rxn": f_prod - float(pmf[0]),
         "i_ts": i_ts,
         "energy_unit": energy_unit,
     }
@@ -69,25 +75,27 @@ def compute_barrier(x_star, pmf, energy_unit: str = "eV") -> dict:
 def find_extrema(x_star, pmf, n_max: int = 2) -> list[dict]:
     """Up to ``n_max`` local maxima of a 1D PMF, ranked by prominence.
 
-    The PMF is taken relative to the reactant (``pmf[0]``), so each maximum's
-    ``height`` is the barrier ``ΔF`` from the reactant to that maximum. Interior
-    peaks are found with :func:`scipy.signal.find_peaks`; if none are found (a
-    monotonic profile) the global maximum is returned as a single extremum.
-    Returned list is sorted left-to-right by reaction coordinate.
+    Each maximum's ``height`` is the barrier ``ΔF`` measured from the lowest point
+    of the PMF to its left (``min(pmf[:i+1])``), i.e. the preceding well, not the
+    first sampled point. Interior peaks are found with
+    :func:`scipy.signal.find_peaks`; if none are found (a monotonic profile) the
+    global maximum is returned as a single extremum. Returned list is sorted
+    left-to-right by reaction coordinate.
     """
     x_star = np.asarray(x_star, dtype=float)
     pmf = np.asarray(pmf, dtype=float)
-    f0 = float(pmf[0])
+
+    def _entry(i: int) -> dict:
+        return {"i": i, "x": float(x_star[i]),
+                "height": float(pmf[i] - pmf[: i + 1].min())}
 
     peaks, props = find_peaks(pmf, prominence=0.0)
     if len(peaks) == 0:
-        i = int(np.argmax(pmf))
-        return [{"i": i, "x": float(x_star[i]), "height": float(pmf[i] - f0)}]
+        return [_entry(int(np.argmax(pmf)))]
 
     # keep the n_max most prominent, then order them by position
     order = np.argsort(props["prominences"])[::-1][:n_max]
-    chosen = sorted(int(peaks[o]) for o in order)
-    return [{"i": i, "x": float(x_star[i]), "height": float(pmf[i] - f0)} for i in chosen]
+    return [_entry(i) for i in sorted(int(peaks[o]) for o in order)]
 
 
 def _track_extrema(records: list[dict], n_max: int = 2) -> list[dict]:
@@ -227,8 +235,14 @@ def _panel_pmf(ax, results) -> dict:
     ax.fill_between(x_star, f_mean_diff - 2 * std_diff, f_mean_diff + 2 * std_diff,
                     alpha=0.25, color="#1f77b4", label="±2σ")
     x_ts, i_ts = barrier["x_ts"], barrier["i_ts"]
+    i_min = barrier["i_min_pre"]
     ax.axvline(x_ts, color="#d62728", linestyle=":", alpha=0.7)
     ax.plot([x_ts], [f_mean_diff[i_ts]], "o", color="#d62728", markersize=7, zorder=5)
+    # preceding-min reference the forward barrier is measured from
+    ax.plot([barrier["x_min_pre"]], [f_mean_diff[i_min]], "v", color="#2ca02c",
+            markersize=8, zorder=5, label="preceding min")
+    ax.annotate("", xy=(x_ts, f_mean_diff[i_ts]), xytext=(x_ts, f_mean_diff[i_min]),
+                arrowprops=dict(arrowstyle="<->", color="#d62728", alpha=0.65, lw=1.3))
     ax.annotate(
         f"ΔF‡ = {barrier['dF_fwd']:.3f} {energy_unit}"
         + (f"\n  = {barrier['kcal']['dF_fwd']:.1f} kcal/mol" if "kcal" in barrier else ""),
