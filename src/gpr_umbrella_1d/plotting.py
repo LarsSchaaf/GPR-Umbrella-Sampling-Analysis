@@ -8,6 +8,9 @@ from scipy.signal import find_peaks
 
 EV_TO_KCAL = 23.060541945
 
+# Single line width used for every data curve so all panels look uniform.
+LINEWIDTH = 1.8
+
 
 def apply_plot_style() -> None:
     plt.rcParams.update({
@@ -23,7 +26,40 @@ def apply_plot_style() -> None:
         "legend.fontsize": 9,
         "xtick.labelsize": 9,
         "ytick.labelsize": 9,
+        "lines.linewidth": LINEWIDTH,
     })
+
+
+def gaussian_flags(all_positions, alpha: float = 0.01, max_n: int = 500,
+                   seed: int = 0) -> list[bool]:
+    """Per-window flag: ``True`` where the CV samples are *unlikely* to be Gaussian.
+
+    Uses the Shapiro-Wilk test, which tests only the *shape* of the distribution
+    (it is invariant under shifting and rescaling), so the question asked is
+    exactly "could these samples come from a Gaussian of *any* mean and sigma?".
+    A multi-modal window (e.g. the restraint straddling two basins -> two peaks)
+    fails this and is flagged. Samples are subsampled to ``max_n`` with a fixed
+    seed before testing: Shapiro-Wilk becomes hypersensitive at large n (flagging
+    trivial deviations), and the cap keeps the flag tracking genuine departures
+    from normality (such as bimodality) rather than sample size. Windows with too
+    few points or no spread are treated as Gaussian (not flagged). Returns a list
+    aligned 1:1 with ``all_positions``.
+    """
+    from scipy.stats import shapiro
+
+    rng = np.random.default_rng(seed)
+    flags: list[bool] = []
+    for p in all_positions:
+        p = np.asarray(p, dtype=float)
+        if len(p) < 8 or np.std(p) < 1e-9:
+            flags.append(False)
+            continue
+        s = p if len(p) <= max_n else rng.choice(p, size=max_n, replace=False)
+        try:
+            flags.append(bool(shapiro(s).pvalue < alpha))
+        except Exception:
+            flags.append(False)
+    return flags
 
 
 def _add_kcal_axis(ax, energy_unit: str = "eV", label: str = "ΔF (kcal/mol)"):
@@ -165,7 +201,7 @@ def plot_barrier_convergence(
             label = "Barrier ΔF‡"
         ax.fill_between(t["time"], t["height"] - 2 * t["std"], t["height"] + 2 * t["std"],
                         color=col, alpha=0.18)
-        ax.plot(t["time"], t["height"], "-o", color=col, markersize=4, linewidth=1.8,
+        ax.plot(t["time"], t["height"], "-o", color=col, markersize=4, linewidth=LINEWIDTH,
                 label=f"{label}: {t['height'][-1]:.3f} {energy_unit}")
     ax.set_xlabel("Simulation time (ps)")
     ax.set_ylabel(f"Barrier ΔF‡ ({energy_unit})")
@@ -186,13 +222,13 @@ def plot_profile_overlay(
 
     Oldest profile is drawn first at α=0.7, ramping to α=1.0 for the newest (drawn
     on top). A ±2σ band is shown only on the newest profile. Colour encodes the
-    simulation time (viridis), matching the GPR overview palette. Pass ``ax`` to
-    draw into an existing subplot instead of a new figure.
+    simulation time (``viridis_r``), so the latest time is the darkest. Pass ``ax``
+    to draw into an existing subplot instead of a new figure.
     """
     apply_plot_style()
     shown = records[-n_overlay:]
     times = np.array([r["time"] for r in shown], dtype=float)
-    cmap = plt.get_cmap("viridis")
+    cmap = plt.get_cmap("viridis_r")
     norm = Normalize(vmin=times.min(), vmax=times.max() if times.max() > times.min()
                      else times.min() + 1.0)
     alphas = np.linspace(0.7, 1.0, len(shown))
@@ -209,7 +245,7 @@ def plot_profile_overlay(
             ax.fill_between(rec["x_star"], np.asarray(rec["pmf"]) - 2 * std,
                             np.asarray(rec["pmf"]) + 2 * std, color=col, alpha=0.15)
         ax.plot(rec["x_star"], rec["pmf"], color=col, alpha=alphas[j],
-                linewidth=2.0 if is_last else 1.6, zorder=2 + j)
+                linewidth=LINEWIDTH, zorder=2 + j)
     ax.set_xlabel(f"Reaction Coordinate ({cv_unit})")
     ax.set_ylabel(f"ΔF ({energy_unit})")
     ax.set_title(f"Free-energy profiles (last {len(shown)})")
@@ -231,7 +267,7 @@ def _panel_pmf(ax, results) -> dict:
     f_mean_diff = results["pmf_mean"]
     std_diff = results["pmf_std"]
     barrier = compute_barrier(x_star, f_mean_diff, energy_unit)
-    ax.plot(x_star, f_mean_diff, color="#1f77b4", linewidth=2, label="GP mean: ΔF(x)")
+    ax.plot(x_star, f_mean_diff, color="#1f77b4", linewidth=LINEWIDTH, label="GP mean: ΔF(x)")
     ax.fill_between(x_star, f_mean_diff - 2 * std_diff, f_mean_diff + 2 * std_diff,
                     alpha=0.25, color="#1f77b4", label="±2σ")
     x_ts, i_ts = barrier["x_ts"], barrier["i_ts"]
@@ -269,7 +305,7 @@ def _panel_mean_force(ax, results, zero_line: bool = False) -> None:
     x_train = results["x_centers"]
     y = results["derivatives"]
     derivative_errors = results["derivative_errors"]
-    ax.plot(x_star, deriv_mean_star, color="#ff7f0e", linewidth=2, label="GP mean: dF/dx")
+    ax.plot(x_star, deriv_mean_star, color="#ff7f0e", linewidth=LINEWIDTH, label="GP mean: dF/dx")
     ax.fill_between(x_star, deriv_mean_star - 2 * deriv_std, deriv_mean_star + 2 * deriv_std,
                     alpha=0.25, color="#ff7f0e", label="±2σ")
     ax.errorbar(x_train, y, yerr=2 * derivative_errors, fmt="o", color="black", markersize=4,
@@ -294,6 +330,7 @@ def _panel_sampling_kde(ax, results) -> None:
         return
     cmap = plt.get_cmap("viridis")
     nwin = len(all_positions)
+    flags = gaussian_flags(all_positions)
     lo = min(float(np.min(p)) for p in all_positions if len(p))
     hi = max(float(np.max(p)) for p in all_positions if len(p))
     grid = np.linspace(lo, hi, 200)
@@ -305,15 +342,22 @@ def _panel_sampling_kde(ax, results) -> None:
             dens = gaussian_kde(p)(grid)
         except np.linalg.LinAlgError:
             continue
-        ax.plot(grid, dens, color=col, lw=1.6)
-        ax.fill_between(grid, dens, color=col, alpha=0.06)
+        ax.plot(grid, dens, color=col, lw=LINEWIDTH)
+        # windows whose sampling is unlikely to be Gaussian (e.g. two peaks) get a
+        # faint red wash instead of the per-window tint -> visible, not alarming.
+        if flags[i]:
+            ax.fill_between(grid, dens, color="#d62728", alpha=0.15)
+        else:
+            ax.fill_between(grid, dens, color=col, alpha=0.06)
     for c in x_train:
         ax.axvline(c, color="grey", lw=0.4, alpha=0.3)
     ax.set_xlabel(f"Reaction Coordinate ({cv_unit})")
     ax.set_ylabel("Density")
     _eq = results.get("equil_time", 0.0) or 0.0
     _eqtxt = f", {_eq:g} ps equil. discarded" if _eq > 0 else ""
-    ax.set_title(f"Window Sampling KDE ({nwin} windows{_eqtxt})")
+    n_flag = sum(flags)
+    _gtxt = f", {n_flag} non-Gaussian" if n_flag else ""
+    ax.set_title(f"Window Sampling KDE ({nwin} windows{_eqtxt}{_gtxt})")
 
 
 def _panel_summary_text(ax, results, barrier: dict | None = None) -> None:
@@ -434,6 +478,7 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     if all_positions:
         cmap = plt.get_cmap("viridis")
         nwin = len(all_positions)
+        flags = gaussian_flags(all_positions)
         lo = min(float(np.min(p)) for p in all_positions if len(p))
         hi = max(float(np.max(p)) for p in all_positions if len(p))
         bins = np.linspace(lo, hi, 60)
@@ -441,15 +486,20 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
             if len(p) < 2:
                 continue
             col = cmap(i / max(nwin - 1, 1))
-            ax3.hist(p, bins=bins, density=True, histtype="stepfilled", alpha=0.07, color=col)
-            ax3.hist(p, bins=bins, density=True, histtype="step", lw=1.8, color=col)
+            # non-Gaussian windows (e.g. bimodal sampling) get a faint red wash so
+            # they stand out against the per-window tint without looking alarming.
+            fill_col, fill_a = ("#d62728", 0.15) if flags[i] else (col, 0.07)
+            ax3.hist(p, bins=bins, density=True, histtype="stepfilled", alpha=fill_a, color=fill_col)
+            ax3.hist(p, bins=bins, density=True, histtype="step", lw=LINEWIDTH, color=col)
         for c in x_train:
             ax3.axvline(c, color="grey", lw=0.4, alpha=0.3)
         ax3.set_xlabel(f"Reaction Coordinate ({cv_unit})")
         ax3.set_ylabel("Density")
         _eq = results.get("equil_time", 0.0) or 0.0
         _eqtxt = f", {_eq:g} ps equil. discarded" if _eq > 0 else ""
-        ax3.set_title(f"Window Sampling Overlap ({nwin} windows{_eqtxt})")
+        n_flag = sum(flags)
+        _gtxt = f", {n_flag} non-Gaussian" if n_flag else ""
+        ax3.set_title(f"Window Sampling Overlap ({nwin} windows{_eqtxt}{_gtxt})")
     else:
         ax3.errorbar(x_train, x_means, yerr=2 * np.sqrt(x_vars / n_samples), fmt="o",
                      alpha=0.6, markersize=4, label="Mean position \u00b12\u03c3")
@@ -493,7 +543,7 @@ def plot_diagnostics(results: dict, output_prefix: str | None = None) -> plt.Fig
     ax7 = fig.add_subplot(gs[2, 0])
     ax7.hist(loo_z, bins=15, density=True, alpha=0.6, color="#9467bd", label="LOO z-scores")
     x_norm = np.linspace(-4, 4, 100)
-    ax7.plot(x_norm, 1 / np.sqrt(2 * np.pi) * np.exp(-x_norm**2 / 2), "k--", linewidth=2,
+    ax7.plot(x_norm, 1 / np.sqrt(2 * np.pi) * np.exp(-x_norm**2 / 2), "k--", linewidth=LINEWIDTH,
              label="N(0,1)")
     ax7.set_xlabel("Z-score")
     ax7.set_ylabel("Density")
