@@ -388,11 +388,15 @@ def _panel_summary_text(ax, results, barrier: dict | None = None) -> None:
         f"  TS at RC = {barrier['x_ts']:.3f} {cv_unit}\n"
         f"  (+/- {2 * std_diff[barrier['i_ts']]:.3f} {energy_unit} PMF 2-sigma at TS)\n\n"
     )
+    # optional simulation-duration line (set by the caller via results["duration_text"])
+    duration_text = results.get("duration_text")
+    duration_block = f"Sim duration: {duration_text}\n" if duration_text else ""
     summary_text = (
         barrier_block
         + "ANALYSIS SUMMARY\n"
         "----------------------------\n"
-        f"Windows: {len(x_train)}   "
+        + duration_block
+        + f"Windows: {len(x_train)}   "
         f"RC: {x_train.min():.2f}..{x_train.max():.2f} {cv_unit}\n"
         f"Mean kappa: {results['kappa'].mean():.3f} {kappa_unit_label}\n"
         f"sigma_f: {results['sigma_f']:.4f} {energy_unit}   "
